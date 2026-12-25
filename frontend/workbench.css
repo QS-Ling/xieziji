@@ -27,6 +27,8 @@ body > header {
 }
 .brand span { font-size: 13px; letter-spacing: 1px; border-color: var(--line); padding-left: 18px; color: var(--muted); }
 .header-right { font-size: 14px; gap: 16px; }
+.header-extra-slot { display: inline-flex; align-items: center; gap: 10px; }
+.header-extra-slot:empty { display: none; }
 .shared-workspace-toolbar { display:flex; justify-content:flex-end; align-items:center; flex-wrap:wrap; gap:8px 16px; padding:8px clamp(18px,4vw,64px); border-bottom:1px solid var(--line); }
 .shared-workspace-toolbar .hint { margin:0; overflow-wrap:anywhere; }
 .shared-workspace-toolbar button { flex-shrink:0; }

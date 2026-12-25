@@ -26,6 +26,7 @@ from backend.presets import Presets
 from backend.workspaces import Workspaces
 from backend.watchdog import ControllerWatchdog
 from backend.workbench import Workbench, AccessDenied, empty_draft
+from backend.frontend_extension import FrontendExtension
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 STATIC = ROOT / 'frontend'
@@ -330,31 +331,31 @@ class Handler(BaseHTTPRequestHandler):
             app = self.device_app(mutation=method == 'POST')
             access = app.workbench
             key = self.headers.get('X-Workbench-Key', '')
+            account = self.request_account()
             # Serialize permission checks with rendering, publication, machine
             # starts and handover. A released grant cannot finish a late write.
             with access.lock:
                 if path.startswith('/api/workbench/'):
                     if method == 'GET' and path == '/api/workbench/status':
-                        return self.respond(200, access.status(key))
+                        return self.respond(200, access.status(key, account=account))
                     if method != 'POST':
                         raise KeyError(path)
                     data = self.read_json()
                     if path == '/api/workbench/claim':
-                        result = access.claim(data.get('name'), data.get('profile_key', ''), data.get('role', 'browser'))
+                        result = access.claim(data.get('name'), data.get('profile_key', ''), data.get('role', 'browser'), account=account)
                     elif path == '/api/workbench/pair':
-                        result = access.pair(key, data.get('kind', 'ai'))
+                        result = access.pair(key, data.get('kind', 'ai'), account=account)
                     elif path == '/api/workbench/redeem':
                         result = access.redeem(data.get('code'), data.get('kind'))
                     elif path == '/api/workbench/release':
-                        result = access.release(key)
+                        result = access.release(key, self.headers.get('X-Workbench-Web', ''), account=account)
                     else:
                         raise KeyError(path)
                     return self.respond(200, result)
                 # The machine's documents and human web controls are shared.
-                # Every AI call needs a live slot grant. A revoked key may never
-                # fall back to the unoccupied, human web API even with a bearer.
+                # Every AI call needs a live grant bound to an account.
                 if key or self.headers.get('X-Workbench-Client') == 'ai':
-                    grant = access.require(key)
+                    grant = access.require(key, account='' if self.headers.get('X-Workbench-Client') == 'ai' else account)
                     if (grant['role'] == 'ai' or self.headers.get('X-Workbench-Client') == 'ai') and not (path.startswith(('/api/workspaces/', '/api/documents/', '/api/library'))
                             or path in ('/api/preview', '/api/line-pitch', '/api/coordinate-preview',
                                         '/api/fonts', '/api/font-status', '/api/font-recommendations', '/api/state', '/api/ports')):
@@ -390,6 +391,12 @@ class Handler(BaseHTTPRequestHandler):
             raise ValueError('写字机不存在，请刷新设备列表')
         return self.server.controllers[key]['app']
 
+    def request_account(self):
+        header_name = getattr(self.server, 'auth_header', 'Remote-User')
+        if not header_name:
+            return ''
+        return (self.headers.get(header_name) or '').strip()
+
     def respond(self, status, content, kind='application/json; charset=utf-8', filename=None):
         if not isinstance(content, bytes):
             content = (json.dumps(content, ensure_ascii=False) if kind.startswith('application/json') else content).encode('utf8')
@@ -403,7 +410,9 @@ class Handler(BaseHTTPRequestHandler):
         if origin in self.server.allowed_origins:
             self.send_header('Access-Control-Allow-Origin', origin)
             self.send_header('Vary', 'Origin')
-        self.send_header('Content-Security-Policy', "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' blob:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'")
+        extension = getattr(self.server, 'frontend_extension', None)
+        csp = extension.csp_header() if extension else "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' blob:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'"
+        self.send_header('Content-Security-Policy', csp)
         if filename: self.send_header('Content-Disposition', f'attachment; filename="{filename}"')
         self.end_headers()
         self.wfile.write(content)
@@ -420,7 +429,7 @@ class Handler(BaseHTTPRequestHandler):
             public_pairing = urlsplit(self.path).path in ('/api/controllers', '/api/workbench/status', '/api/workbench/redeem')
             if self.server.workbench_required and (public_pairing or (target and (
                     target['app'].workbench.grant(self.headers.get('X-Workbench-Key', ''))
-                    or target['app'].workbench.web_allowed(self.headers.get('X-Workbench-Web', ''))))):
+                    or target['app'].workbench.web_allowed(self.headers.get('X-Workbench-Web', ''), self.request_account())))):
                 return True
             actual = self.headers.get('Authorization', '')
             if not hmac.compare_digest(actual, 'Bearer ' + self.server.app.token):
@@ -483,10 +492,22 @@ class Handler(BaseHTTPRequestHandler):
             files['/workbench-access.css'] = ('workbench-access.css', 'text/css')
             files['/mcp-client.zip'] = ('mcp-client.zip', 'application/zip')
             if not self.server.serve_frontend: raise KeyError(path)
+            if path.startswith('/ext/'):
+                extension = getattr(self.server, 'frontend_extension', None)
+                resolved = extension.resolve_asset(unquote(path[len('/ext/'):])) if extension else None
+                if not resolved: raise KeyError(path)
+                asset_path, asset_mime = resolved
+                self.respond(200, asset_path.read_bytes(), asset_mime); return
             if path not in files: raise KeyError(path)
             name, kind = files[path]
             if kind == 'application/zip':
                 self.respond(200, (STATIC / name).read_bytes(), kind, 'zhijian-mcp-client.zip'); return
+            if kind == 'text/html' and getattr(self.server, 'frontend_extension', None):
+                rendered = self.server.frontend_extension.render_html(
+                    (STATIC / name).read_text(encoding='utf8'),
+                    page='help' if name == 'ai-help.html' else 'index',
+                )
+                self.respond(200, rendered, kind + '; charset=utf-8'); return
             self.respond(200, (STATIC / name).read_bytes(), kind + '; charset=utf-8')
         except AccessDenied as error: self.respond(403, dict(error=str(error)))
         except KeyError: self.respond(404, dict(error='页面或接口不存在'))
@@ -521,10 +542,12 @@ class WebServer(ThreadingHTTPServer):
     request_queue_size = 64
 
 
-def create_server(app, host='127.0.0.1', port=8080, extra_hosts=(), extra_ports=(), frontend_origins=(), serve_frontend=True, controllers=None, workbench=True):
+def create_server(app, host='127.0.0.1', port=8080, extra_hosts=(), extra_ports=(), frontend_origins=(), serve_frontend=True, controllers=None, workbench=True, auth_header='Remote-User', frontend_extension=None):
     server = WebServer((host, port), Handler)
     server.app = app
     server.workbench_required = workbench
+    server.auth_header = auth_header
+    server.frontend_extension = frontend_extension or FrontendExtension()
     server.controllers = controllers or {'windows': dict(name='Windows 写字机', app=app)}
     server.default_controller = next(iter(server.controllers))
     server.allowed_origins = set(frontend_origins)
@@ -544,6 +567,9 @@ def main():
     parser.add_argument('--controller-url', default=os.environ.get('PLOTTER_CONTROLLER_URL', 'http://127.0.0.1:8090'))
     parser.add_argument('--controllers-file', type=pathlib.Path, default=os.environ.get('PLOTTER_CONTROLLERS_FILE'), help='Private server-side controller registry; never served to browsers')
     parser.add_argument('--frontend-origin', action='append', default=[], help='Explicit independent frontend origin, e.g. http://localhost:8081')
+    parser.add_argument('--frontend-extension', type=pathlib.Path, default=os.environ.get('PLOTTER_FRONTEND_EXTENSION'), help='Optional JSON config for external frontend themes, branding, slots, and CSP')
+    parser.add_argument('--csp-origin', action='append', default=[], help='Additional external origin allowed in Content-Security-Policy')
+    parser.add_argument('--auth-header', default=os.environ.get('PLOTTER_AUTH_HEADER', 'Remote-User'), help='Reverse-proxy user identity header (default: Remote-User; empty string disables)')
     parser.add_argument('--api-only', action='store_true', help='Disable bundled frontend hosting')
     parser.add_argument('--allow-unauthenticated', action='store_true', help='Explicitly allow network access without a token')
     parser.add_argument('--allow-host', action='append', default=[], help='LAN hostname/IP without port')
@@ -558,6 +584,11 @@ def main():
         parsed = urlsplit(origin)
         if parsed.scheme not in ('http', 'https') or not parsed.netloc or parsed.path or parsed.query or parsed.fragment:
             parser.error('前端来源必须为完整 http(s)://主机:端口，不含路径')
+    env_csp_origins = [item.strip() for item in os.environ.get('PLOTTER_CSP_ORIGINS', '').split(',') if item.strip()]
+    try:
+        frontend_extension = FrontendExtension.from_file(args.frontend_extension, extra_csp_origins=[*env_csp_origins, *args.csp_origin])
+    except (OSError, ValueError, json.JSONDecodeError) as error:
+        parser.error(f'前端扩展配置无效: {error}')
     app = Application(args.font_dir, args.jobs_dir, token, ControllerClient(args.controller_url))
     controllers = None
     if args.controllers_file:
@@ -575,7 +606,7 @@ def main():
             contact=entry.get('contact_startup',False)
             if contact: target.default_control=dict(controller_type='grbl',pen_up=0,pen_down=13.5,pen_feed=100)
             controllers[key]=dict(name=entry['name'],app=target,contact_startup=contact)
-    server = create_server(app, args.host, args.port, args.allow_host, args.allow_origin_port, args.frontend_origin, not args.api_only, controllers)
+    server = create_server(app, args.host, args.port, args.allow_host, args.allow_origin_port, args.frontend_origin, not args.api_only, controllers, auth_header=args.auth_header.strip(), frontend_extension=frontend_extension)
     app.font_updates.start()
     app.watchdog.start()
     print(f'Plotter backend: http://{args.host}:{server.server_port} | fonts={len(app.fonts)} | controller={args.controller_url}', flush=True)

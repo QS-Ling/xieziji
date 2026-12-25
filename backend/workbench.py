@@ -1,4 +1,4 @@
-"""Exclusive AI slot with revocable grants; documents stay machine-shared."""
+"""Account-bound multi-AI workbench access; documents stay machine-shared."""
 import hashlib
 import json
 import os
@@ -42,7 +42,16 @@ class Workbench:
         if self.file.exists():
             self.data = json.loads(self.file.read_text(encoding='utf8'))
         else:
-            self.data = dict(profiles={}, owner=None, grants={}, pairing=None)
+            self.data = {}
+        self.data.setdefault('profiles', {})
+        self.data.setdefault('grants', {})
+        self.data.setdefault('pairings', {})
+        # Migrate legacy single pairing if present
+        legacy_pair = self.data.pop('pairing', None)
+        if isinstance(legacy_pair, dict) and legacy_pair.get('hash'):
+            self.data['pairings'][legacy_pair['hash']] = legacy_pair
+        # Clear legacy exclusive owner field so old slot lock no longer blocks anyone
+        self.data['owner'] = None
 
     def save(self):
         temp = self.file.with_suffix('.tmp')
@@ -52,66 +61,122 @@ class Workbench:
             os.fsync(stream.fileno())
         os.replace(temp, self.file)
 
-    def grant(self, key):
-        return self.data['grants'].get(digest(key)) if key and self.data['owner'] else None
+    def _prune_pairings(self):
+        now = time.time()
+        pairings = self.data.setdefault('pairings', {})
+        expired = [k for k, v in pairings.items() if not isinstance(v, dict) or v.get('expires', 0) < now]
+        for k in expired:
+            pairings.pop(k, None)
 
-    def web_allowed(self, profile_key):
+    def _account_user_id(self, account):
+        return 'acct:' + account.strip()
+
+    def grant(self, key):
+        return self.data['grants'].get(digest(key)) if key else None
+
+    def web_allowed(self, profile_key, account=''):
+        if account:
+            return True
         profile = self.data['profiles'].get(digest(profile_key)) if profile_key else None
         return bool(profile and profile.get('web_access'))
 
-    def require(self, key, browser=False):
+    def require(self, key, browser=False, account=''):
+        if account and not key:
+            return dict(user=self._account_user_id(account), name=account, account=account, role='browser')
         grant = self.grant(key)
-        if not grant or grant['user'] != self.data['owner']['user']:
-            raise AccessDenied('请先领取 AI 档口或使用本轮配对码连接；原占用可能已结束')
+        if not grant:
+            raise AccessDenied('当前 AI 凭证无效或已断开，请在网页重新生成配对码连接')
         if browser and grant['role'] != 'browser':
-            raise AccessDenied('此操作需在已配对的网页中执行')
+            raise AccessDenied('此操作需在已登录的网页中执行')
         return grant
 
-    def status(self, key=''):
+    def status(self, key='', account=''):
+        account = (account or '').strip()
         grant = self.grant(key)
-        owner = self.data['owner']
-        return dict(required=True, occupied=bool(owner), mine=bool(grant),
-                    owner_name=owner['name'] if owner else None,
-                    session_id=owner['session'] if owner else None,
-                    role=grant['role'] if grant else None,
-                    user_id=grant['user'] if grant else None)
+        ai_grants = [g for g in self.data['grants'].values() if g.get('role') == 'ai']
+        active_accounts = sorted({g.get('name') or g.get('account') or '未知账户' for g in ai_grants})
+        my_user = self._account_user_id(account) if account else (grant['user'] if grant else None)
+        my_ai_count = sum(1 for g in ai_grants if my_user and g.get('user') == my_user)
+        mine = bool(account or grant)
+        owner_name = account or (grant.get('name') if grant else (active_accounts[0] if active_accounts else None))
+        return dict(
+            required=True,
+            multi_ai=True,
+            account=account or None,
+            occupied=bool(ai_grants),
+            mine=mine,
+            owner_name=owner_name,
+            session_id=my_user,
+            role='browser' if account else (grant['role'] if grant else None),
+            user_id=my_user,
+            active_ai_count=len(ai_grants),
+            my_ai_count=my_ai_count,
+            active_accounts=active_accounts,
+        )
 
-    def new_grant(self, user, role):
+    def new_grant(self, user, role, name='', account=''):
         key = secrets.token_urlsafe(32)
-        self.data['grants'][digest(key)] = dict(user=user, role=role)
+        self.data['grants'][digest(key)] = dict(
+            user=user,
+            role=role,
+            name=name or account or user,
+            account=account or name or '',
+            created_at=time.time(),
+        )
         return key
 
-    def claim(self, name, profile_key='', role='browser'):
-        if self.data['owner']:
-            raise AccessDenied('AI 档口正在由 ' + self.data['owner']['name'] + ' 使用，请等待对方退出 AI 占用')
+    def claim(self, name, profile_key='', role='browser', account=''):
+        account = (account or '').strip()
         if role not in ('browser', 'ai'):
             raise ValueError('客户端类型无效')
-        if not isinstance(name, str) or not 1 <= len(name.strip()) <= 40 or any(ord(c) < 32 for c in name):
+        display_name = account or (name.strip() if isinstance(name, str) else '')
+        if not 1 <= len(display_name) <= 40 or any(ord(c) < 32 for c in display_name):
             raise ValueError('请填写 1–40 字的使用者名称')
+        if account:
+            user_id = self._account_user_id(account)
+            if not profile_key or digest(profile_key) not in self.data['profiles']:
+                profile_key = secrets.token_urlsafe(32)
+                self.data['profiles'][digest(profile_key)] = dict(user=user_id, name=display_name, web_access=True)
+            key = self.new_grant(user_id, role, name=display_name, account=account)
+            self.save()
+            return dict(key=key, profile_key=profile_key, **self.status(key, account=account))
         profile = self.data['profiles'].get(digest(profile_key)) if profile_key else None
-        if profile_key and not profile:
-            raise AccessDenied('个人凭证无效，请使用原浏览器或重新领取新身份')
         if not profile:
             profile_key = secrets.token_urlsafe(32)
-            profile = dict(user=uuid.uuid4().hex, name=name.strip(), web_access=role == 'browser')
+            profile = dict(user=uuid.uuid4().hex, name=display_name, web_access=role == 'browser')
             self.data['profiles'][digest(profile_key)] = profile
-        elif role == 'browser':
-            profile['web_access'] = True
-        self.data['owner'] = dict(user=profile['user'], name=name.strip(), session=uuid.uuid4().hex)
-        self.data['grants'] = {}
-        self.data['pairing'] = None
-        key = self.new_grant(profile['user'], role)
+        else:
+            profile['name'] = display_name
+            if role == 'browser':
+                profile['web_access'] = True
+        key = self.new_grant(profile['user'], role, name=display_name)
         self.save()
-        return dict(key=key, profile_key=profile_key, **self.status(key))
+        return dict(key=key, profile_key=profile_key, **self.status(key, account=account))
 
-    def pair(self, key, kind='ai'):
-        self.require(key)
+    def pair(self, key, kind='ai', account=''):
+        account = (account or '').strip()
         if kind not in ('ai', 'browser'):
             raise ValueError('配对类型无效')
+        if account:
+            user_id = self._account_user_id(account)
+            owner_name = account
+        else:
+            grant = self.require(key)
+            user_id = grant['user']
+            owner_name = grant.get('name') or '未命名用户'
+        self._prune_pairings()
         code = secrets.token_hex(6).upper()
-        self.data['pairing'] = dict(hash=digest(code), expires=time.time() + 300, kind=kind)
+        expires = time.time() + 300
+        self.data['pairings'][digest(code)] = dict(
+            hash=digest(code),
+            expires=expires,
+            kind=kind,
+            user=user_id,
+            name=owner_name,
+            account=account or owner_name,
+        )
         self.save()
-        return dict(code=code, expires_at=self.data['pairing']['expires'], kind=kind)
+        return dict(code=code, expires_at=expires, kind=kind, account=owner_name)
 
     def redeem(self, code, expected_kind=None):
         now = time.time()
@@ -119,28 +184,53 @@ class Workbench:
         if len(self.attempts) >= 20:
             raise AccessDenied('配对尝试过多，请一分钟后重试')
         self.attempts.append(now)
-        pair = self.data['pairing']
-        if (not isinstance(code, str) or not pair or not self.data['owner']
-                or pair['expires'] < now or digest(code.strip().upper()) != pair['hash']):
+        self._prune_pairings()
+        if not isinstance(code, str) or not code.strip():
+            raise AccessDenied('配对码无效、已使用或已过期，请重新生成')
+        code_hash = digest(code.strip().upper())
+        pair = self.data['pairings'].get(code_hash)
+        if not pair or pair.get('expires', 0) < now:
             raise AccessDenied('配对码无效、已使用或已过期，请重新生成')
         kind = pair['kind']
         if expected_kind and kind != expected_kind:
             raise AccessDenied('配对码用途不符，请生成用于 ' + expected_kind + ' 的配对码')
-        user = self.data['owner']['user']
-        key = self.new_grant(user, kind)
-        self.data['pairing'] = None
-        result = dict(key=key, **self.status(key))
+        user = pair['user']
+        name = pair.get('name') or pair.get('account') or '未知账户'
+        account = pair.get('account') or name
+        key = self.new_grant(user, kind, name=name, account=account)
+        self.data['pairings'].pop(code_hash, None)
         profile_key = secrets.token_urlsafe(32)
-        self.data['profiles'][digest(profile_key)] = dict(user=user, name=self.data['owner']['name'], web_access=kind == 'browser')
-        result['profile_key'] = profile_key
+        self.data['profiles'][digest(profile_key)] = dict(user=user, name=name, web_access=kind == 'browser')
         self.save()
+        result = dict(key=key, profile_key=profile_key, **self.status(key, account=account if kind == 'browser' else ''))
         return result
 
-    def release(self, key):
-        self.require(key)
-        self.data.update(owner=None, grants={}, pairing=None)
+    def release(self, key, profile_key='', account=''):
+        account = (account or '').strip()
+        target_user = None
+        if account:
+            target_user = self._account_user_id(account)
+        else:
+            grant = self.grant(key)
+            if grant:
+                target_user = grant['user']
+            elif profile_key:
+                profile = self.data['profiles'].get(digest(profile_key))
+                if profile:
+                    target_user = profile['user']
+        if not target_user:
+            return self.status(account=account)
+        # Only revoke grants & pending pairings belonging to THIS account/user
+        self.data['grants'] = {
+            h: g for h, g in self.data['grants'].items()
+            if g.get('user') != target_user
+        }
+        self.data['pairings'] = {
+            h: p for h, p in self.data.get('pairings', {}).items()
+            if p.get('user') != target_user
+        }
         self.save()
-        return self.status()
+        return self.status(account=account)
 
     def library(self, key):
         directory = self.root / 'library'

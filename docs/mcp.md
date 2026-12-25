@@ -1,10 +1,10 @@
 # 共享写字台与 AI MCP 接口
 
-网页、机器共享工作区与 AI 档口分开：
+网页、机器共享工作区与 AI 接入分开：
 
-- 同一控制器、同一设备端口共用文字、排版、缓存预览和实时书写进度。所有获准访问服务的网页都能查看、手动编辑、操作机器，不需要占用 AI。
-- 同一台机器一次只允许一位使用者占用 AI 档口。占用者通过一次性配对码接入自己的 Codex 或 DeepSeek Harness（DSH）。
-- 退出 AI 占用撤销本轮全部 AI 会话，不清空文档、不改变预览、不停止正在执行的任务。下一位的 AI 接着读同一份内容。
+- 同一控制器、同一设备端口共用文字、排版、缓存预览、本机共享文档库和实时书写进度。所有获准访问服务的网页都能查看、手动编辑、操作机器。
+- 取消单人独占 AI 档口锁：后端默认识别反向代理透传的 `Remote-User` 统一认证账户（无反代认证时支持本地填名启用），支持多账户、多 AI 通过一次性配对码并发接入，各账户互不抢占。
+- 断开本账户 AI 仅撤销**当前账户**的 AI 会话与待使用配对码，不影响其他成员的 AI，也不清空文档、不改变预览、不停止正在执行的任务。
 - 网页与 AI 修改都使用现有 revision 校验，拒绝旧版本覆盖；运行中页面始终执行已缓存的固定路径。
 
 前端首页提供“如何调用 AI”入口，打开 `/ai-help.html`。包含安装步骤、按当前服务地址生成的 Codex/DSH 配置、复制按钮、配对流程、文本/公式示例、预览调节、共享与交接说明。指南页面不用占用 AI 即可查看。
@@ -34,15 +34,15 @@ DSH 使用官方 `@deepseek-ai/dsh-mcp-client` 插件加载 stdio 服务，命�
 
 AI 使用宿主自己的模型。网页中已有导入功能可加载 TXT、Markdown、文档 JSON；AI 可以直接将当前对话中可访问的题目、解答和 LaTeX 内容通过 `create_document` 送入后端。
 
-## 配对与交接
+## 配对与协作
 
-1. 网页已显示本机共享文档与机器状态；需要 AI 时点击“占用 AI 档口”。
+1. 网页已显示本机共享文档库与机器状态；若前方反代已传递 `Remote-User`，页面自动识别当前账户，否则填写使用者名称并点击“启用本账户 AI”。
 2. 点击“连接我的 AI”，复制提示词给宿主。提示词包含业务地址、控制器 ID、设备端口、一次性 AI 配对码。
-3. AI 调用 `pair_workbench(controller, code)`。配对码 5 分钟有效，仅能使用一次，新码取代旧码。
+3. AI 调用 `pair_workbench(controller, code)`。配对码 5 分钟有效，仅能使用一次；可重复生成多个配对码并发连接多个 AI。
 4. AI 读取共享文档与 revision，试排、看图、调整，再发布到网页。
-5. 点击“退出 AI 占用”或调用 `release_workbench`。可以在机器仍在书写时交接 AI，运行路径与进度保持原样。
+5. 点击“断开本账户 AI”或调用 `release_workbench`，仅撤销当前账户下的 AI 凭证，不影响他人或正在书写的任务。
 
-也可由 AI 调用 `claim_workbench` 占用空闲 AI 档口，再让网页输入返回的浏览器配对码。`browser_pairing` 可以补发网页管理码。网页“连接另一网页管理 AI”可以给另一浏览器本轮管理权限；共享文字本来就可见，不需要该码。
+也可由 AI 调用 `claim_workbench` 领取凭证，再让网页输入返回的浏览器配对码。`browser_pairing` 可以补发网页管理码。
 
 MCP 默认将本机配对身份和当前会话凭证保存到 `~/.zhijian-plotter/mcp-sessions.json`。`--state-file` 或 `PLOTTER_MCP_STATE` 可以指定私有文件路径。退出后文件中的旧 AI 会话即使尚未清理，也会被服务器拒绝。
 
@@ -86,12 +86,14 @@ MCP 默认将本机配对身份和当前会话凭证保存到 `~/.zhijian-plotte
 
 ## 接口与权限
 
-- `GET /api/workbench/status`：AI 档口状态。
-- `POST /api/workbench/claim`：名称、可选本机身份凭证与客户端类型。
-- `POST /api/workbench/pair`：生成 `ai` 或 `browser` 配对码，需要本轮管理凭证。
+- `GET /api/workbench/status`：当前账户、本账户及全站活跃 AI 数量与连接状态。
+- `POST /api/workbench/claim`：名称、可选本机身份凭证与客户端类型（支持反代 `Remote-User` 绑定）。
+- `POST /api/workbench/pair`：生成 `ai` 或 `browser` 配对码（支持多配对码并发存在，按账户归属）。
 - `POST /api/workbench/redeem`：兑换一次性配对码并绑定用途。
-- `POST /api/workbench/release`：撤销本轮 AI 档口凭证，不操作机器。
+- `POST /api/workbench/release`：仅撤销当前账户的 AI 凭证与待配对码，不影响其他账户与正在运行的机器任务。
 - `GET /api/library`、`POST /api/library/save|load|new`：本机共享文档快照，变更需要最新 revision。
+
+反向代理认证头默认为 `Remote-User`（可通过 `--auth-header` 或 `PLOTTER_AUTH_HEADER` 自定义或设为空字符串关闭）。若未置于反向代理后运行，请注意通过防火墙或 `--auth-header ""` 防止客户端伪造请求头。
 
 AI 适配器发送 `X-Workbench-Client: ai` 和当前 `X-Workbench-Key`。AI 必须持有有效本轮凭证；即使知道共享服务令牌，退出后的旧 AI 凭证也不能退回网页权限继续调用。AI 仅有文档、预览和读取进度的能力，不提供启动、暂停、点动、抬落笔等机器操作。
 

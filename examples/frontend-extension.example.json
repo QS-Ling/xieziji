@@ -1,0 +1,53 @@
+{
+  "title": "写字机控制台 — Example Portal",
+  "theme_color": "#f8f9fd",
+  "favicon": "https://portal.example.com/static/logo.svg",
+  "body_classes": [
+    "portal-service",
+    "portal-service--plotter"
+  ],
+  "shell_classes": [
+    "site-shell"
+  ],
+  "brand": {
+    "href": "https://portal.example.com/",
+    "logo_src": "https://portal.example.com/static/logo.svg",
+    "text": "PORTAL",
+    "mark": "LAB",
+    "aria_label": "返回门户主页",
+    "title": "返回门户主页"
+  },
+  "header_extra_attrs": {
+    "data-appearance-controls": ""
+  },
+  "footer": {
+    "left": "© 2026 Example Portal · 写字机控制台",
+    "right": "本地生成 · 浏览器预览 · 串口执行"
+  },
+  "head_scripts": [
+    {
+      "src": "https://portal.example.com/static/appearance-init.js",
+      "defer": false
+    }
+  ],
+  "portal_styles": [
+    "https://portal.example.com/static/site.css",
+    "https://portal.example.com/static/skins.css"
+  ],
+  "head_styles": [
+    "/ext/portal-skin-bridge.css"
+  ],
+  "body_scripts": [
+    {
+      "src": "https://portal.example.com/static/appearance.js",
+      "defer": true
+    }
+  ],
+  "assets_dir": "./frontend-ext-assets",
+  "csp_origins": [
+    "https://portal.example.com"
+  ],
+  "csp_allow_inline_style": true,
+  "csp_allow_data_uri": true,
+  "apply_to_help": false
+}
