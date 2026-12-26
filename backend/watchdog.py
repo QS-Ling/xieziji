@@ -13,6 +13,15 @@ import time
 from urllib.parse import urlparse
 
 
+def _default_note(message):
+    line = f'controller-watchdog: {time.strftime("%m-%d %H:%M:%S")} {message}'
+    try:
+        print(line, flush=True)
+    except UnicodeEncodeError:
+        # Redirected Windows stdout may use a code page without Chinese.
+        print(line.encode('ascii', 'backslashreplace').decode('ascii'), flush=True)
+
+
 class ControllerWatchdog:
     def __init__(self, client, profiles, jobs_dir, task='Xieziji-Controller',
                  interval=5., stable_seconds=12., reconnect_interval=5., reconnect_deadline=600.,
@@ -25,7 +34,7 @@ class ControllerWatchdog:
         self.stable_seconds = stable_seconds
         self.reconnect_interval = reconnect_interval
         self.reconnect_deadline = reconnect_deadline
-        self.note = note or (lambda message: print(f'controller-watchdog: {time.strftime("%m-%d %H:%M:%S")} {message}', flush=True))
+        self.note = note or _default_note
         self.stopped = threading.Event()
         self.worker = None
 

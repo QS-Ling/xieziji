@@ -1,4 +1,6 @@
 """Controller watchdog: transport-fault detection and idle auto-recovery."""
+import contextlib
+import io
 import pathlib
 import tempfile
 import threading
@@ -52,6 +54,17 @@ class WatchdogDetectionTests(unittest.TestCase):
 
 
 class WatchdogRecoveryTests(unittest.TestCase):
+    def test_recovery_survives_windows_redirected_stdout(self):
+        with tempfile.TemporaryDirectory() as directory:
+            client = FakeClient(fault())
+            watchdog = ControllerWatchdog(client, FakeProfiles(), directory)
+            watchdog._restart_service = lambda: None
+            with io.TextIOWrapper(io.BytesIO(), encoding='cp1252') as stream:
+                with contextlib.redirect_stdout(stream):
+                    watchdog._recover(client.snapshot())
+                self.assertIn(b'COM5', stream.buffer.getvalue())
+            self.assertEqual(len(client.connected), 1)
+
     def test_idle_fault_restarts_service_and_reconnects(self):
         with tempfile.TemporaryDirectory() as directory:
             client = FakeClient(fault())
